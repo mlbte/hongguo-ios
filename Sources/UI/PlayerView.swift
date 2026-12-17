@@ -21,6 +21,8 @@ struct PlayerScreen: View {
     @State private var commentsVisible = false
     @State private var moreVisible = false
     @State private var moreSubview: PlayerMoreSubview = .main
+    /// 横屏时从右侧展开的设置面板：画面缩到左边继续播放，不再用整屏 sheet 把画面盖住。
+    @State private var sidePanel: PlayerSidePanel?
     /// 短剧详情 over the player; the episode waits paused underneath and goes on when the sheet closes.
     @State private var detailVisible = false
     @State private var resumeAfterDetail = false
@@ -55,7 +57,8 @@ struct PlayerScreen: View {
     private var touchLocked: Bool { orientationBeforeTouchLock != nil }
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
-    private var playerPanelOpen: Bool { episodesVisible || speedsVisible || danmakuVisible || commentsVisible || detailVisible || moreVisible }
+    private var playerPanelOpen: Bool { episodesVisible || speedsVisible || danmakuVisible || commentsVisible || detailVisible || moreVisible || sidePanel != nil }
+    private var sidePanelOpen: Bool { sidePanel != nil }
     private var usingLevelControl: Bool { openLevel != nil || touchingLevel != nil }
     private var showLevelControls: Bool {
         landscape && scenePhase == .active && !chromeHidden && !playerPanelOpen && !surface.pipActive && !surface.pipStarting
@@ -88,7 +91,7 @@ struct PlayerScreen: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let layout = EpisodeCommentsLayout(in: geometry, visible: commentsVisible)
+            let layout = PlayerOverlayLayout(in: geometry, comments: commentsVisible, panel: sidePanelOpen)
             playbackStage(in: geometry)
                 .frame(width: layout.stage.width, height: layout.stage.height)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -97,12 +100,17 @@ struct PlayerScreen: View {
                         commentsPanel(side: layout.side)
                             .frame(width: layout.drawer.width, height: layout.drawer.height)
                             .transition(layout.transition)
+                    } else if let panel = sidePanel {
+                        sidePanelView(panel)
+                            .frame(width: layout.drawer.width, height: layout.drawer.height)
+                            .transition(layout.transition)
                     }
                 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: sidePanelOpen)
                 .background {
                     // Keep the same layer centered in the area left by the drawer and keyboard.
                     GeometryReader { full in
-                        let beside = commentsVisible && layout.side
+                        let beside = (commentsVisible || sidePanelOpen) && layout.side
                         let videoHeight = commentsVisible
                             ? min(full.size.height, layout.stage.height + geometry.safeAreaInsets.top) : full.size.height
                         pages(height: videoHeight)
@@ -174,9 +182,16 @@ struct PlayerScreen: View {
             }
             .onChange(of: landscape) { _ in
                 speedsVisible = false
+                sidePanel = nil
                 dragCancelled()
                 cleanScreen = false
                 clearLandscapeGestureHud()
+            }
+            .onChange(of: sidePanel) { panel in
+                guard panel != nil else { return }
+                session.endHold()
+                clearLandscapeGestureHud()
+                cleanScreen = false
             }
             .onChange(of: canDragEpisode) { allowed in if !allowed { dragCancelled() } }
             .onChange(of: showLevelControls) { visible in
@@ -254,7 +269,17 @@ struct PlayerScreen: View {
             VStack(spacing: 0) {
                 // The insets keep touches near the controls from reaching the picture; with the controls gone the whole screen responds.
                 Color.clear.frame(height: cleanScreen ? 0 : (geometry.size.height < 420 ? 58 : 64)).allowsHitTesting(false)
-                videoGestures
+                if sidePanel == nil {
+                    videoGestures
+                } else {
+                    // 抽屉打开时，点画面任意位置收回面板，画面继续播放。
+                    Button(action: closeSidePanel) {
+                        Color.clear.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭设置面板")
+                    .accessibilityIdentifier("player.panelBackdrop")
+                }
                 Color.clear.frame(height: cleanScreen ? 0 : (landscape ? 112 : 118)).allowsHitTesting(false)
             }.ignoresSafeArea(edges: cleanScreen ? .all : []).allowsHitTesting(!touchLocked).accessibilityHidden(touchLocked).zIndex(1)
             if let start = seekDragStart, session.duration > 0 {
@@ -566,6 +591,55 @@ struct PlayerScreen: View {
         }
     }
 
+    // MARK: 横屏设置面板
+
+    /// 横屏一律用右侧抽屉，竖屏才用系统 sheet：画面永远不会被整块盖住。
+    private func showEpisodes() {
+        session.endHold()
+        clearLandscapeGestureHud()
+        cleanScreen = false
+        if landscape {
+            sidePanel = .episodes
+        } else {
+            episodesVisible = true
+        }
+    }
+
+    private func showDanmakuSettings() {
+        session.endHold()
+        clearLandscapeGestureHud()
+        cleanScreen = false
+        if landscape {
+            sidePanel = .danmaku
+        } else {
+            danmakuVisible = true
+        }
+    }
+
+    private func showMore(_ subview: PlayerMoreSubview = .main) {
+        session.endHold()
+        clearLandscapeGestureHud()
+        cleanScreen = false
+        moreSubview = subview
+        if landscape {
+            sidePanel = .more
+        } else {
+            moreVisible = true
+        }
+    }
+
+    private func closeSidePanel() {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { sidePanel = nil }
+    }
+
+    /// 横屏倍速菜单的档位，自定义速度也保留在列表里，避免已选值不显示。
+    private var speedMenuRates: [Float] {
+        var rates = PlaybackSpeed.menuRates
+        let current = PlaybackSpeed.normalize(model.speed)
+        if !rates.contains(current) { rates.append(current); rates.sort() }
+        return rates
+    }
+
     private var videoGestureHint: String {
         let action = session.isPlaying ? "暂停" : "继续播放"
         return "双击" + action + "，可通过辅助功能操作切换上一集或下一集"
@@ -759,8 +833,7 @@ struct PlayerScreen: View {
 
             if let sleepBadge = sleepTimer.badgeText {
                 Button {
-                    moreSubview = .timer
-                    moreVisible = true
+                    showMore(.timer)
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "moon.zzz.fill").font(.system(size: 10))
@@ -780,8 +853,7 @@ struct PlayerScreen: View {
 
             if model.backgroundPlayback {
                 Button {
-                    moreSubview = .main
-                    moreVisible = true
+                    showMore()
                 } label: {
                     Image(systemName: "headphones")
                         .font(.system(size: 14, weight: .semibold))
@@ -795,8 +867,7 @@ struct PlayerScreen: View {
             }
 
             Button {
-                moreSubview = .main
-                moreVisible = true
+                showMore()
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.title3.weight(.semibold))
@@ -839,8 +910,7 @@ struct PlayerScreen: View {
                 Button { if surface.pipActive { surface.stopPictureInPicture() } else { surface.startPictureInPicture() } } label: { Image(systemName: surface.pipActive ? "pip.exit" : "pip.enter").font(.title3).frame(width: 40, height: 44) }.accessibilityLabel(surface.pipActive ? "退出小窗" : "小窗播放").accessibilityIdentifier("player.pip")
             }
             Button {
-                moreSubview = .main
-                moreVisible = true
+                showMore()
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.title3.weight(.semibold))
@@ -908,7 +978,7 @@ struct PlayerScreen: View {
     }
 
     private func errorPanel(_ message: String) -> some View {
-        VStack(spacing: 16) { Image(systemName: "exclamationmark.circle").font(.largeTitle); Text(message).font(.subheadline).multilineTextAlignment(.center).lineLimit(5); HStack(spacing: 15) { Button("重试", action: session.retry).buttonStyle(.borderedProminent).tint(Color(hex: 0xC94426)); Button("选择其他集") { episodesVisible = true }.buttonStyle(.bordered) } }.padding(25).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
+        VStack(spacing: 16) { Image(systemName: "exclamationmark.circle").font(.largeTitle); Text(message).font(.subheadline).multilineTextAlignment(.center).lineLimit(5); HStack(spacing: 15) { Button("重试", action: session.retry).buttonStyle(.borderedProminent).tint(Color(hex: 0xC94426)); Button("选择其他集") { showEpisodes() }.buttonStyle(.bordered) } }.padding(25).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
     }
 
     private var portraitBottomBar: some View {
@@ -951,7 +1021,7 @@ struct PlayerScreen: View {
 
             // Signature Hongguo Plan B bottom strip: Episode picker pill + quick Danmaku toggle + quick Speed picker.
             HStack(spacing: 8) {
-                Button { episodesVisible = true } label: {
+                Button { showEpisodes() } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "list.bullet")
                             .font(.system(size: 14, weight: .semibold))
@@ -1026,9 +1096,9 @@ struct PlayerScreen: View {
                 Spacer(minLength: 0)
                 DanmakuControl(enabled: model.danmaku.enabled,
                     onToggle: { var next = model.danmaku; next.enabled.toggle(); session.app.setDanmaku(next) },
-                    onSettings: { danmakuVisible = true })
-                Button { speedsVisible = true } label: { Text(PlaybackSpeed.label(model.speed)).font(.subheadline.weight(.semibold)).frame(minWidth: 52, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("播放倍速").accessibilityValue(PlaybackSpeed.label(model.speed)).accessibilityIdentifier("player.speed")
-                Button { episodesVisible = true } label: { Label("选集", systemImage: "square.grid.2x2").font(.subheadline.weight(.semibold)).frame(minHeight: 44).contentShape(Rectangle()) }.accessibilityIdentifier("player.episodes")
+                    onSettings: { showDanmakuSettings() })
+                PlaybackSpeedMenu(speed: model.speed, rates: speedMenuRates) { session.setSpeed($0) }
+                Button { showEpisodes() } label: { Label("选集", systemImage: "square.grid.2x2").font(.subheadline.weight(.semibold)).frame(minHeight: 44).contentShape(Rectangle()) }.accessibilityIdentifier("player.episodes")
                 Button(action: exitFullScreen) { Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 40, height: 44).contentShape(Rectangle()) }.accessibilityLabel("退出全屏").accessibilityIdentifier("player.exitFullScreen")
             }.buttonStyle(.plain)
         }
@@ -1045,6 +1115,100 @@ struct PlayerScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { episodesVisible = false } } }
         }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
+    }
+
+    // MARK: 横屏右侧面板
+
+    private func sidePanelView(_ panel: PlayerSidePanel) -> some View {
+        Group {
+            switch panel {
+            case .more:
+                moreDrawer
+            case .episodes, .danmaku:
+                VStack(spacing: 0) {
+                    sidePanelHeader(panel)
+                    sidePanelBody(panel)
+                }
+            }
+        }
+        .background(Color(hex: 0x151517).ignoresSafeArea())
+        .overlay(alignment: .leading) {
+            Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1).allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("player.sidePanel")
+    }
+
+    private func sidePanelHeader(_ panel: PlayerSidePanel) -> some View {
+        HStack(spacing: 8) {
+            Text(panel == .episodes ? session.detail.episodeCountLabel("选集") : "弹幕设置")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            if panel == .episodes {
+                Text("正在看第 \(visibleEpisode.index) 集")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Color(hex: 0xF08058))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color(hex: 0xF08058).opacity(0.16), in: Capsule())
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            Button(action: closeSidePanel) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.10), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭面板")
+            .accessibilityIdentifier("player.sidePanel.close")
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 46)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1).allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func sidePanelBody(_ panel: PlayerSidePanel) -> some View {
+        switch panel {
+        case .episodes:
+            EpisodeSelectionGrid(model: model, detail: session.detail, selected: session.index, inPlayer: true) { index in
+                closeSidePanel()
+                if index != session.index { session.go(to: index) }
+                else if session.error != nil { session.retry() }
+            }
+        case .danmaku:
+            DanmakuSettingsPanel(model: session.app)
+        case .more:
+            EmptyView()
+        }
+    }
+
+    private var moreDrawer: some View {
+        PlayerMoreSheet(
+            model: model,
+            session: session,
+            sleepTimer: sleepTimer,
+            pipPossible: surface.pipPossible,
+            pipActive: surface.pipActive,
+            portraitImmersive: false,
+            isPortrait: false,
+            subview: $moreSubview,
+            onTogglePiP: {
+                closeSidePanel()
+                if surface.pipActive { surface.stopPictureInPicture() }
+                else { surface.startPictureInPicture() }
+            },
+            onCleanScreen: {
+                closeSidePanel()
+                cleanScreen = true
+            },
+            onDismiss: closeSidePanel
+        )
     }
 
     private func commentsPanel(side: Bool) -> some View {
@@ -1108,6 +1272,70 @@ struct PlayerScreen: View {
             .navigationTitle("弹幕设置").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { danmakuVisible = false } } }
         }.presentationDetents([.height(415), .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
+    }
+}
+
+/// 横屏倍速入口：和清晰度一样，弹出一个锚定在按钮上的小菜单，不再整屏模糊遮挡画面。
+private struct PlaybackSpeedMenu: View {
+    let speed: Float
+    let rates: [Float]
+    let commit: (Float) -> Void
+
+    var body: some View {
+        Menu {
+            Picker("播放倍速", selection: Binding(get: { PlaybackSpeed.normalize(speed) }, set: { commit($0) })) {
+                ForEach(rates, id: \.self) { rate in
+                    Text(PlaybackSpeed.label(rate)).tag(rate)
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(PlaybackSpeed.label(speed))
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            .frame(minWidth: 60, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("播放倍速")
+        .accessibilityValue(PlaybackSpeed.label(speed))
+        .accessibilityIdentifier("player.speed")
+    }
+}
+
+/// 横屏右侧抽屉的三种内容。
+enum PlayerSidePanel: Equatable {
+    case episodes
+    case danmaku
+    case more
+}
+
+/// 播放器覆盖层布局：评论和设置面板在宽屏上贴右侧展开，画面缩到左边继续播放。
+private struct PlayerOverlayLayout {
+    let side: Bool
+    let stage: CGSize
+    let drawer: CGSize
+
+    var transition: AnyTransition { .move(edge: side ? .trailing : .bottom).combined(with: .opacity) }
+
+    init(in geometry: GeometryProxy, comments: Bool, panel: Bool) {
+        let size = geometry.size
+        let insets = geometry.safeAreaInsets
+        side = size.width + insets.leading + insets.trailing > size.height + insets.top + insets.bottom
+        let visible = comments || panel
+        if side {
+            // 抽屉宽度留够控件，同时保证画面一侧至少还有 430pt 宽的操作区。
+            let preferred = min(max(288, size.width * 0.36), 396)
+            let width = comments ? min(size.width * 0.45, 400) : max(240, min(preferred, size.width - 430))
+            drawer = CGSize(width: width, height: size.height)
+            stage = CGSize(width: visible ? max(size.width - width, 1) : size.width, height: size.height)
+        } else {
+            let height = min(max(size.height * 0.62, 220), max(0, size.height - 40))
+            drawer = CGSize(width: size.width, height: height)
+            stage = CGSize(width: size.width, height: visible ? max(size.height - height, 1) : size.height)
+        }
     }
 }
 
@@ -1179,35 +1407,62 @@ private struct EpisodeSelectionGrid: View {
         let colors = inPlayer ? AppTheme.immersive.colors(dark: true) : model.appearance
         let unselectedBackground = inPlayer ? Color.white.opacity(0.08) : colors.surface
         let baseline = model.followingEntry(for: detail.drama.id)?.baseline
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Text(detail.drama.title).font(.headline).foregroundStyle(colors.ink).lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if detail.episodes.indices.contains(selected) {
-                        Text("第 \(detail.episodes[selected].index) 集").font(.caption)
-                            .foregroundStyle(colors.muted).fixedSize()
-                    }
-                }
-                FollowSeriesRow(model: model, detail: detail, colors: colors)
-                    .id(account.historyOwner)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) {
-                    ForEach(Array(detail.episodes.enumerated()), id: \.element.id) { index, episode in
-                        let current = index == selected
-                        Button { select(index) } label: {
-                            Text("\(episode.index)").font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity).frame(height: 48)
-                                .foregroundStyle(current ? Color.white : colors.ink)
-                                .background(current ? Color(hex: 0xC94426) : unselectedBackground, in: RoundedRectangle(cornerRadius: 11))
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Text(detail.drama.title).font(.headline).foregroundStyle(colors.ink).lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if detail.episodes.indices.contains(selected) {
+                            Button { scroll(proxy, to: selected, animated: true) } label: {
+                                Text("第 \(detail.episodes[selected].index) 集")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(colors.muted)
+                                    .padding(.horizontal, 9).padding(.vertical, 4)
+                                    .background(unselectedBackground, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .accessibilityLabel("回到当前第 \(detail.episodes[selected].index) 集")
+                            .accessibilityIdentifier("episode.jumpToCurrent")
                         }
-                        .buttonStyle(.plain)
-                        .episodeMarker(episode, newAfter: baseline, color: current ? .white : colors.accent)
+                    }
+                    FollowSeriesRow(model: model, detail: detail, colors: colors)
+                        .id(account.historyOwner)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: inPlayer ? 44 : 49), spacing: inPlayer ? 8 : 10)], spacing: inPlayer ? 9 : 12) {
+                        ForEach(Array(detail.episodes.enumerated()), id: \.element.id) { index, episode in
+                            let current = index == selected
+                            Button { select(index) } label: {
+                                Text("\(episode.index)").font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity).frame(height: inPlayer ? 42 : 48)
+                                    .foregroundStyle(current ? Color.white : colors.ink)
+                                    .background(current ? Color(hex: 0xC94426) : unselectedBackground, in: RoundedRectangle(cornerRadius: 11))
+                            }
+                            .buttonStyle(.plain)
+                            .episodeMarker(episode, newAfter: baseline, color: current ? .white : colors.accent)
+                            .id(index)
+                        }
                     }
                 }
+                .padding(inPlayer ? 14 : 20)
             }
-            .padding(20)
+            // 打开就停在正在看的那一集，不再总是从第一集开始翻。
+            .onAppear { scroll(proxy, to: selected, animated: false) }
+            .onChange(of: selected) { value in scroll(proxy, to: value, animated: true) }
         }
         .background(inPlayer ? Color(hex: 0x171719) : colors.background)
+    }
+
+    private func scroll(_ proxy: ScrollViewProxy, to index: Int, animated: Bool) {
+        guard detail.episodes.indices.contains(index) else { return }
+        // 等这一帧排好版再滚，LazyVGrid 里的目标格子此时才存在。
+        DispatchQueue.main.asyncAfter(deadline: .now() + (animated ? 0 : 0.06)) {
+            if animated {
+                withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(index, anchor: .center) }
+            } else {
+                proxy.scrollTo(index, anchor: .center)
+            }
+        }
     }
 }
 
